@@ -1,0 +1,205 @@
+from __future__ import annotations
+
+import hashlib
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class MarketSnapshot(BaseModel):
+    market_ticker: str
+    title: str = ""
+    subtitle: str = ""
+    status: str = ""
+    last_price: float = 0.0
+    yes_bid: float = 0.0
+    yes_ask: float = 0.0
+    volume: float = 0.0
+    open_interest: float = 0.0
+    best_yes_bid_size: float = 0.0
+    best_no_bid: float = 0.0
+    best_no_bid_size: float = 0.0
+    implied_yes_ask: float = 0.0
+    implied_no_ask: float = 0.0
+    implied_yes_ask_size: float = 0.0
+    yes_depth_contracts: float = 0.0
+    no_depth_contracts: float = 0.0
+    book_tradeable: bool = False
+    close_time: str = ""
+    raw_market: dict = Field(default_factory=dict)
+
+
+class ResearchCandidate(BaseModel):
+    market_ticker: str
+    title: str
+    strategy: str = "research_screen"
+    market_regime: str = "two_sided"
+    trade_side: Literal["yes", "no"] = "yes"
+    thesis: str
+    last_price: float
+    yes_bid: float
+    yes_ask: float
+    volume: float
+    spread: float
+    inferred_true_probability: float = 0.0
+    side_probability: float = 0.0
+    confidence: float = 0.0
+    edge_bps: float = 0.0
+    expected_value_per_contract: float = 0.0
+    entry_price: float = 0.0
+    exit_price: float = 0.0
+    target_exit_price: float = 0.0
+    stop_loss_price: float = 0.0
+    executable: bool = False
+    execution_quality_score: float = 0.0
+    liquidity_score: float = 0.0
+    exit_feasibility_score: float = 0.0
+    bid_support_ratio: float = 0.0
+    entry_ask_size: float = 0.0
+    exit_bid_size: float = 0.0
+    entry_depth_contracts: float = 0.0
+    exit_depth_contracts: float = 0.0
+    best_yes_bid_size: float = 0.0
+    implied_yes_ask_size: float = 0.0
+    yes_depth_contracts: float = 0.0
+    no_depth_contracts: float = 0.0
+    execution_notes: str = ""
+    profit_taking_strategy: str = ""
+
+
+class PaperPosition(BaseModel):
+    market_ticker: str
+    title: str
+    side: Literal["yes"] = "yes"
+    contracts: int
+    entry_price: float
+    entry_cost: float
+    current_price: float
+    current_value: float
+    unrealized_pnl: float
+    opened_at: str
+    updated_at: str
+    entry_cycle: int
+    thesis: str = ""
+
+
+class PaperState(BaseModel):
+    cash: float
+    realized_pnl: float = 0.0
+    positions: list[PaperPosition] = Field(default_factory=list)
+    cooldowns: dict[str, int] = Field(default_factory=dict)
+    last_cycle: int = 0
+    updated_at: str = ""
+
+
+class PaperTrade(BaseModel):
+    recorded_at: str
+    cycle: int
+    action: Literal["buy_yes", "sell_yes"]
+    market_ticker: str
+    title: str
+    contracts: int
+    price: float
+    notional: float
+    fee: float = 0.0
+    realized_pnl: float = 0.0
+    reason: str
+
+
+class OrderPreviewRequest(BaseModel):
+    ticker: str
+    action: Literal["buy", "sell"] = "buy"
+    side: Literal["yes", "no"] = "yes"
+    count: int = 1
+    yes_price: int = 50
+    max_cost: int = 100
+    time_in_force: str = "immediate_or_cancel"
+    idempotency_key: str = ""
+    signal_id: str = ""
+
+    def to_order_payload(self) -> dict:
+        payload = {
+            "ticker": self.ticker,
+            "action": self.action,
+            "side": self.side,
+            "count": self.count,
+            "client_order_id": self.client_order_id(),
+            "type": "limit",
+            "time_in_force": self.normalized_time_in_force(),
+        }
+        price_key = "yes_price" if self.side == "yes" else "no_price"
+        if self.action == "buy":
+            payload["buy_max_cost"] = self.max_cost
+            payload[price_key] = self.yes_price
+        else:
+            payload[price_key] = self.yes_price
+        return payload
+
+    def normalized_time_in_force(self) -> str:
+        value = str(self.time_in_force or "").strip().lower()
+        aliases = {
+            "ioc": "immediate_or_cancel",
+            "immediate_or_cancel": "immediate_or_cancel",
+            "fok": "fill_or_kill",
+            "fill_or_kill": "fill_or_kill",
+            "gtc": "good_till_canceled",
+            "good_till_canceled": "good_till_canceled",
+        }
+        return aliases.get(value, "immediate_or_cancel")
+
+    def client_order_id(self) -> str:
+        basis = (
+            f"{self.ticker}|{self.action}|{self.side}|{self.count}|"
+            f"{self.yes_price}|{self.max_cost}|{self.time_in_force}|{self.idempotency_key}"
+        )
+        digest = hashlib.sha256(basis.encode("utf-8")).hexdigest()[:16]
+        return f"krb-{digest}"
+
+
+class TrackedOrder(BaseModel):
+    order_id: str = ""
+    client_order_id: str = ""
+    signal_id: str = ""
+    ticker: str = ""
+    side: str = ""
+    action: str = ""
+    count: int = 0
+    yes_price: int = 0
+    status: str = ""
+    last_response: dict = Field(default_factory=dict)
+    created_at: str = ""
+    updated_at: str = ""
+
+
+class OrderLedger(BaseModel):
+    orders: list[TrackedOrder] = Field(default_factory=list)
+    updated_at: str = ""
+
+
+class DemoPosition(BaseModel):
+    ticker: str
+    position_fp: str = "0.00"
+    total_traded_dollars: str = "0.0000"
+    market_exposure_dollars: str = "0.0000"
+    realized_pnl_dollars: str = "0.0000"
+    fees_paid_dollars: str = "0.0000"
+    last_updated_ts: str = ""
+    related_order_ids: list[str] = Field(default_factory=list)
+    related_client_order_ids: list[str] = Field(default_factory=list)
+    related_signal_ids: list[str] = Field(default_factory=list)
+    related_signal_sides: dict[str, str] = Field(default_factory=dict)
+
+
+class PositionLedger(BaseModel):
+    positions: list[DemoPosition] = Field(default_factory=list)
+    source: str = "portfolio_positions"
+    updated_at: str = ""
+
+
+class LiveRiskState(BaseModel):
+    kill_switch_enabled: bool = False
+    kill_switch_reason: str = ""
+    kill_switch_updated_at: str = ""
+    baseline_day: str = ""
+    baseline_realized_pnl_dollars: float = 0.0
+    updated_at: str = ""
