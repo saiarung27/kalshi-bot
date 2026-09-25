@@ -72,9 +72,36 @@ class KalshiRestClient:
         )
         return payload.get("events", payload if isinstance(payload, list) else [])
 
-    def get_markets(self, *, limit: int = 25, status: str = "open") -> list[dict]:
-        payload = self._request("GET", "/markets", {"limit": limit, "status": status})
+    def get_markets(self, *, limit: int = 25, status: str = "open", cursor: str | None = None) -> dict:
+        params: dict[str, Any] = {"limit": limit, "status": status}
+        if cursor:
+            params["cursor"] = cursor
+        payload = self._request("GET", "/markets", params)
+        return payload
+
+    def get_markets_list(self, *, limit: int = 25, status: str = "open", cursor: str | None = None) -> list[dict]:
+        payload = self.get_markets(limit=limit, status=status, cursor=cursor)
         return payload.get("markets", payload if isinstance(payload, list) else [])
+
+    def get_markets_paginated(
+        self,
+        *,
+        limit: int = 1000,
+        status: str = "open",
+        max_pages: int = 1,
+    ) -> list[dict]:
+        cursor: str | None = None
+        combined: list[dict] = []
+        page_limit = min(1000, max(1, limit))
+
+        for _ in range(max(1, max_pages)):
+            payload = self.get_markets(limit=page_limit, status=status, cursor=cursor)
+            markets = payload.get("markets", payload if isinstance(payload, list) else [])
+            combined.extend(markets)
+            cursor = payload.get("cursor") if isinstance(payload, dict) else None
+            if not cursor:
+                break
+        return combined
 
     def get_market(self, ticker: str) -> dict:
         payload = self._request("GET", f"/markets/{ticker}")

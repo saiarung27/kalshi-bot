@@ -202,4 +202,41 @@ class LiveRiskState(BaseModel):
     kill_switch_updated_at: str = ""
     baseline_day: str = ""
     baseline_realized_pnl_dollars: float = 0.0
+    last_reconcile_mismatch_at: str = ""
+    last_reconcile_mismatch_reason: str = ""
+    updated_at: str = ""
+
+
+class LiveManagedTrade(BaseModel):
+    ticker: str
+    side: Literal["yes", "no"] = "yes"
+    signal_id: str = ""
+    status: str = "pending_entry"
+    entry_order_id: str = ""
+    entry_client_order_id: str = ""
+    exit_order_id: str = ""
+    exit_client_order_id: str = ""
+    contracts: int = 0
+    entry_price: float = 0.0
+    target_price: float = 0.0
+    stop_price: float = 0.0
+    max_hold_minutes: int = 0
+    opened_at: str = ""
+    closed_at: str = ""
+    updated_at: str = ""
+    last_mark_price: float = 0.0
+    last_marked_at: str = ""
+    unrealized_return_pct: float = 0.0
+    exit_price: float = 0.0
+    exit_reason: str = ""
+    realized_pnl_dollars: float = 0.0
+    notes: str = ""
+
+
+class LiveTradeState(BaseModel):
+    trades: list[LiveManagedTrade] = Field(default_factory=list)
+    cooldowns: dict[str, str] = Field(default_factory=dict)
+    family_cooldowns: dict[str, str] = Field(default_factory=dict)
+    consecutive_loss_count: int = 0
+    last_closed_trade_key: str = ""
     updated_at: str = ""

@@ -2,7 +2,15 @@
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 from typing import Any
+
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from repo_bootstrap import bootstrap_repo_python
+
+bootstrap_repo_python(Path(__file__).resolve().parents[1])
 
 from operator_brief import gather_brief
 
@@ -31,8 +39,44 @@ def gather_next_actions(*, minutes: int, top: int, limit: int) -> dict[str, Any]
     attention_rows = list(snapshot.get("attention_rows") or [])
     trend_rows = list(snapshot.get("trend_rows") or [])
     promotion_rows = list(snapshot.get("promotion_rows") or [])
+    live_trades = dict((snapshot.get("live_trades") or {}))
+    dashboard_events = list(snapshot.get("dashboard_events") or [])
 
     actions: list[str] = []
+
+    readiness_events = [
+        row for row in dashboard_events if str(row.get("section") or "") == "readiness"
+    ]
+    latest_readiness = readiness_events[-1] if readiness_events else {}
+    readiness_blockers = list(latest_readiness.get("blockers") or [])
+    reconcile_mismatches = int(latest_readiness.get("reconcile_mismatch_count") or 0)
+    kill_switch_enabled = bool(latest_readiness.get("kill_switch_enabled"))
+
+    if readiness_blockers:
+        actions.append(
+            "Re-enable live queue only after blockers clear: "
+            + ", ".join(readiness_blockers)
+        )
+
+    if kill_switch_enabled:
+        actions.append(
+            "Inspect live kill switch state: python scripts/live_kill_switch.py --with-account"
+        )
+    if reconcile_mismatches > 0 or "reconcile" in readiness_blockers:
+        actions.append("Repair order-state drift: python scripts/reconcile_orders.py")
+        actions.append("Refresh position ledger: python scripts/refresh_positions.py")
+    if any(name in readiness_blockers for name in ("open_positions", "open_orders", "ticker_exposure", "total_exposure")):
+        actions.append(
+            "Review current live risk caps and account state: python scripts/live_kill_switch.py --with-account"
+        )
+    if "order_rate" in readiness_blockers:
+        actions.append("Pause new live orders until the hourly order-rate cap resets, then re-run: python scripts/live_readiness_check.py")
+    if any(name in readiness_blockers for name in ("min_balance", "daily_loss_cap", "planned_order_notional")):
+        actions.append("Re-run readiness before any live preview: python scripts/live_readiness_check.py")
+    if int(live_trades.get("pending_exit_trades") or 0) > 0:
+        actions.append("Watch pending live exits before adding exposure: python scripts/operator_dashboard.py --top 5")
+    elif int(live_trades.get("open_trades") or 0) > 0:
+        actions.append("Review open live trade marks and exit thresholds: python scripts/operator_pulse.py --minutes 60")
 
     tradeable_promotion = [
         row for row in promotion_rows if bool((row.get("promotion") or {}).get("live_capable_now")) or bool(row.get("tradeable_now"))
@@ -40,6 +84,8 @@ def gather_next_actions(*, minutes: int, top: int, limit: int) -> dict[str, Any]
     if tradeable_promotion:
         row = tradeable_promotion[0]
         actions.append(f"Review live-capable candidate first: {row.get('ticker','')}")
+        if not readiness_blockers:
+            actions.append("Autonomous live loop is eligible to start: python main.py live")
 
     high_attention = sorted(
         attention_rows,
@@ -87,12 +133,16 @@ def gather_next_actions(*, minutes: int, top: int, limit: int) -> dict[str, Any]
     if not actions:
         actions.append("No immediate operator action suggested from current state.")
 
+    deduped: list[str] = []
+    for action in actions:
+        if action not in deduped:
+            deduped.append(action)
     return {
         "generated_at": snapshot.get("generated_at"),
         "minutes": minutes,
         "top": top,
         "limit": limit,
-        "actions": actions[:top],
+        "actions": deduped[:top],
     }
 
 

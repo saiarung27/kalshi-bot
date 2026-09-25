@@ -57,7 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--minutes", type=int, default=60, help="Only show events from the recent window")
     parser.add_argument(
         "--section",
-        choices=["all", "snapshot", "queue", "watch", "promotion"],
+        choices=["all", "snapshot", "readiness", "queue", "watch", "promotion"],
         default="all",
         help="Filter to a specific dashboard section",
     )
@@ -84,6 +84,18 @@ def main() -> int:
 
     recent = events[-max(1, args.top) :]
     for event in recent:
+        if str(event.get("section") or "") == "readiness":
+            print(
+                f"{event.get('recorded_at','')} section=readiness "
+                f"type={event.get('change_type','')} "
+                f"ready={event.get('ready_for_live_trading')} "
+                f"risk_ok={event.get('risk_ok')} "
+                f"kill_switch={event.get('kill_switch_enabled')} "
+                f"orders_last_hour={event.get('orders_last_hour')} "
+                f"reconcile_mismatches={event.get('reconcile_mismatch_count')} "
+                f"blockers={','.join(event.get('blockers') or []) or 'none'}"
+            )
+            continue
         print(
             f"{event.get('recorded_at','')} section={event.get('section','')} "
             f"type={event.get('change_type','')} item={event.get('item','')}"

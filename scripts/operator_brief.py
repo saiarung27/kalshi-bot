@@ -78,6 +78,7 @@ def gather_brief(*, minutes: int, top: int, limit: int) -> dict[str, Any]:
         "minutes": minutes,
         "top": top,
         "limit": limit,
+        "live_trades": dict(snapshot.get("live_trades") or {}),
         "queue_rows": list(snapshot.get("queue_rows") or []),
         "attention_rows": list(snapshot.get("attention_rows") or []),
         "trend_rows": list(snapshot.get("trend_rows") or []),
@@ -96,10 +97,13 @@ def render_brief(snapshot: dict[str, Any]) -> None:
     attention_rows = list(snapshot.get("attention_rows") or [])
     trend_rows = list(snapshot.get("trend_rows") or [])
     promotion_rows = list(snapshot.get("promotion_rows") or [])
+    live_trades = dict(snapshot.get("live_trades") or {})
     dashboard_events = list(snapshot.get("dashboard_events") or [])
     attention_events = list(snapshot.get("attention_events") or [])
     control_events = list(snapshot.get("control_events") or [])
     pulse_events = list(snapshot.get("pulse_events") or [])
+    readiness_events = [row for row in dashboard_events if str(row.get("section") or "") == "readiness"]
+    latest_readiness = readiness_events[-1] if readiness_events else {}
 
     print("Operator brief")
     print(f"Window: last {minutes}m")
@@ -112,8 +116,17 @@ def render_brief(snapshot: dict[str, Any]) -> None:
         f"attention={len(attention_rows)} "
         f"trends={len(trend_rows)} "
         f"dashboard_events={len(dashboard_events)} "
-        f"control_events={len(control_events)}"
+        f"control_events={len(control_events)} "
+        f"live_open={int(live_trades.get('open_trades') or 0)}"
     )
+    if latest_readiness:
+        print(
+            f"  readiness_ready={latest_readiness.get('ready_for_live_trading')} "
+            f"kill_switch={latest_readiness.get('kill_switch_enabled')} "
+            f"orders_last_hour={int(latest_readiness.get('orders_last_hour') or 0)} "
+            f"reconcile_mismatches={int(latest_readiness.get('reconcile_mismatch_count') or 0)} "
+            f"blockers={','.join(latest_readiness.get('blockers') or []) or 'none'}"
+        )
     print()
 
     print("Queue leaders")

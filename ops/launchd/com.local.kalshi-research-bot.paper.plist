@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.local.kalshi-research-bot.paper</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/saiarungunuganti/CascadeProjects/kalshi-research-bot/.venv/bin/python</string>
+    <string>-u</string>
+    <string>/Users/saiarungunuganti/CascadeProjects/kalshi-research-bot/main.py</string>
+    <string>paper</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/saiarungunuganti/CascadeProjects/kalshi-research-bot</string>
+  <key>StandardOutPath</key>
+  <string>/Users/saiarungunuganti/CascadeProjects/kalshi-research-bot/logs/paper.out</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/saiarungunuganti/CascadeProjects/kalshi-research-bot/logs/paper.err</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+    <key>PAPER_REALISTIC_EXECUTION</key>
+    <string>true</string>
+    <key>PAPER_USE_OBSERVE_UNIVERSE</key>
+    <string>true</string>
+    <key>PAPER_USE_STREAMS</key>
+    <string>false</string>
+    <key>PAPER_POLL_SECONDS</key>
+    <string>60</string>
+    <key>OBSERVE_USE_STREAMS</key>
+    <string>false</string>
+    <key>OBSERVE_EVENT_SEED_LIMIT</key>
+    <string>200</string>
+    <key>OBSERVE_SEED_MARKET_LIMIT</key>
+    <string>250</string>
+    <key>OBSERVE_SEED_MARKET_PAGES</key>
+    <string>1</string>
+    <key>OBSERVE_SEED_ORDERBOOK_PROBE_COUNT</key>
+    <string>75</string>
+    <key>KALSHI_REQUEST_TIMEOUT_SECONDS</key>
+    <string>5</string>
+    <key>LIVE_ORDER_SUBMIT_ENABLED</key>
+    <string>false</string>
+    <key>LIVE_AUTONOMOUS_SUBMIT_ENABLED</key>
+    <string>false</string>
+  </dict>
+</dict>
+</plist>

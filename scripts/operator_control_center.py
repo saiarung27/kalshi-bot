@@ -5,7 +5,7 @@ import argparse
 from typing import Any
 
 from operator_attention_overview import gather_overview
-from operator_dashboard import gather_dashboard
+from operator_dashboard import gather_dashboard, reenable_conditions_lines
 
 
 def _safe_float(value: Any) -> float:
@@ -29,6 +29,8 @@ def gather_control_center(*, top: int, minutes: int, limit: int) -> dict[str, An
     queue_rows = list(dashboard.get("queue_rows") or [])
     watch_rows = list(dashboard.get("watch_rows") or [])
     promotion_rows = list(dashboard.get("promotion_rows") or [])
+    readiness = dict(dashboard.get("readiness") or {})
+    live_trades = dict(dashboard.get("live_trades") or {})
     attention_rows = list(overview.get("attention") or [])
     trend_rows = list(overview.get("trends") or [])
     attention_tickers = {str(row.get("ticker") or "") for row in attention_rows if str(row.get("ticker") or "")}
@@ -39,6 +41,8 @@ def gather_control_center(*, top: int, minutes: int, limit: int) -> dict[str, An
         "minutes": max(1, minutes),
         "top": max(1, top),
         "limit": max(1, limit),
+        "readiness": readiness,
+        "live_trades": live_trades,
         "queue_rows": queue_rows,
         "watch_rows": watch_rows,
         "promotion_rows": promotion_rows,
@@ -55,6 +59,9 @@ def render_control_center(snapshot: dict[str, Any]) -> None:
     attention_rows = list(snapshot.get("attention_rows") or [])
     trend_rows = list(snapshot.get("trend_rows") or [])
     overlap = list(snapshot.get("overlap") or [])
+    readiness = dict(snapshot.get("readiness") or {})
+    live_trades = dict(snapshot.get("live_trades") or {})
+    risk_gate = dict(readiness.get("risk_gate") or {})
     top = int(snapshot.get("top", 5) or 5)
     minutes = int(snapshot.get("minutes", 240) or 240)
 
@@ -69,13 +76,41 @@ def render_control_center(snapshot: dict[str, Any]) -> None:
         f"closest_live_capable={len(promotion_rows)} "
         f"attention_alerts={len(attention_rows)} "
         f"trend_alerts={len(trend_rows)} "
-        f"overlap={len(overlap)}"
+        f"overlap={len(overlap)} "
+        f"readiness={'yes' if readiness.get('ready') else 'no'} "
+        f"live_open={int(live_trades.get('open_trades') or 0)}"
     )
+    if not risk_gate.get("eligible", True):
+        print(
+            f"  queue_suppressed_by_readiness={','.join(risk_gate.get('blockers') or []) or 'unknown_blocker'}"
+        )
+        print("  re-enable conditions:")
+        for line in reenable_conditions_lines(risk_gate):
+            print(f"    - {line}")
+    print()
+
+    print("Live trades")
+    rows = list(live_trades.get("rows") or [])
+    if not rows:
+        print("  none")
+    else:
+        for row in rows[:top]:
+            print(
+                f"  {row.get('ticker','')} side={str(row.get('side') or 'yes').upper()} "
+                f"status={row.get('status','')} contracts={int(row.get('contracts') or 0)} "
+                f"entry={_safe_float(row.get('entry_price')):.3f} "
+                f"mark={_safe_float(row.get('last_mark_price')):.3f} "
+                f"pnl={_safe_float(row.get('unrealized_return_pct')):+.1f}% "
+                f"exit_reason={row.get('exit_reason') or 'none'}"
+            )
     print()
 
     print("Top queue")
     if not queue_rows:
-        print("  none")
+        if risk_gate.get("eligible", True):
+            print("  none")
+        else:
+            print("  suppressed by live readiness")
     else:
         for row in queue_rows[:top]:
             candidate = row.get("candidate") or {}
@@ -83,7 +118,8 @@ def render_control_center(snapshot: dict[str, Any]) -> None:
                 f"  {row.get('ticker','')} side={str(candidate.get('trade_side','yes')).upper()} "
                 f"edge={_safe_float(candidate.get('edge_bps')):+.0f}bps "
                 f"conf={_safe_float(candidate.get('confidence')):.2f} "
-                f"queue_score={_safe_float(row.get('queue_score')):+.1f}"
+                f"queue_score={_safe_float(row.get('queue_score')):+.1f} "
+                f"ready={'yes' if not row.get('suppressed_by_live_readiness') else 'no'}"
             )
     print()
 

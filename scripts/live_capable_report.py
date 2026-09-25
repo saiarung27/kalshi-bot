@@ -4,11 +4,20 @@ from __future__ import annotations
 import argparse
 from typing import Any
 
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from repo_bootstrap import bootstrap_repo_python
+
+bootstrap_repo_python(Path(__file__).resolve().parents[1])
+
 import httpx
 
 from kalshi_bot.clients.rest import KalshiRestClient
 from kalshi_bot.config import settings
-from kalshi_bot.live_assist import execution_history_gate, load_assisted_queue
+from kalshi_bot.live_assist import load_assisted_queue, promotion_status
+from kalshi_bot.live_risk import LiveRiskManager
 from kalshi_bot.orderbook import summarize_orderbook
 
 
@@ -60,38 +69,25 @@ def side_tradeability_summary(book: dict[str, Any], *, side: str) -> dict[str, A
     }
 
 
-def promotion_gap(history: dict[str, Any], *, tradeable_now: bool) -> tuple[float, list[str]]:
-    gaps: list[str] = []
-    distance = 0.0
-    if not tradeable_now:
-        gaps.append("not_tradeable_now")
-        distance += 2.0
-
-    samples = int(history.get("sample_count", 0) or 0)
-    sample_gap = max(0, settings.live_assist_min_execution_samples - samples)
-    if sample_gap > 0:
-        gaps.append(f"samples+{sample_gap}")
-        distance += sample_gap * 0.75
-
-    execution_score = _safe_float(history.get("effective_score"))
-    execution_gap = max(0.0, settings.live_assist_min_execution_score - execution_score)
-    if execution_gap > 0:
-        gaps.append(f"exec_score+{execution_gap:.2f}")
-        distance += execution_gap * 10.0
-
-    family_score = _safe_float(history.get("family_score"))
-    family_gap = max(0.0, settings.live_assist_min_tradable_family_score - family_score)
-    if family_gap > 0:
-        gaps.append(f"family_score+{family_gap:.2f}")
-        distance += family_gap * 10.0
-
-    if int(history.get("losses", 0) or 0) > int(history.get("wins", 0) or 0):
-        gaps.append("wins_below_losses")
-        distance += 1.5
-
-    if not gaps:
-        gaps.append("live_capable_now")
-    return distance, gaps
+def risk_gate_status(risk_report: dict[str, Any]) -> tuple[bool, list[str]]:
+    checks = risk_report.get("checks") or {}
+    blockers: list[str] = []
+    for name in (
+        "kill_switch",
+        "min_balance",
+        "daily_loss_cap",
+        "total_exposure",
+        "ticker_exposure",
+        "open_positions",
+        "planned_order_notional",
+        "order_rate",
+        "open_orders",
+        "reconcile",
+    ):
+        if checks.get(name, {}).get("ok"):
+            continue
+        blockers.append(name)
+    return bool(risk_report.get("ok")) and not blockers, blockers
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -119,7 +115,11 @@ def main() -> int:
         return 1
 
     client = KalshiRestClient()
+    risk = LiveRiskManager()
     try:
+        balance = client.get_balance() if client.is_authenticated() else {}
+        positions = client.get_positions() if client.is_authenticated() else {}
+        orders = client.get_orders(limit=100) if client.is_authenticated() else {}
         report_rows: list[dict[str, Any]] = []
         for row in rows:
             candidate = row.get("candidate") or {}
@@ -127,7 +127,6 @@ def main() -> int:
             side = str(candidate.get("trade_side") or "yes").lower()
             if not ticker:
                 continue
-            history = execution_history_gate(candidate)
             book_summary: dict[str, Any] = {}
             tradeability = {"tradeable": False}
             fetch_error = ""
@@ -138,8 +137,23 @@ def main() -> int:
             except (httpx.HTTPError, RuntimeError) as exc:
                 fetch_error = str(exc)
 
-            live_capable_now = bool(tradeability.get("tradeable") and history.get("eligible"))
-            distance, gaps = promotion_gap(history, tradeable_now=bool(tradeability.get("tradeable")))
+            risk_report = risk.assess(
+                ticker=ticker,
+                planned_max_cost_cents=settings.live_order_max_cost_cents,
+                balance_payload=balance,
+                positions_payload=positions,
+                orders_payload=orders,
+                auto_halt_on_reconcile_mismatch=False,
+            )
+            risk_ok, risk_blockers = risk_gate_status(risk_report)
+            promotion = promotion_status(candidate, tradeable_now=bool(tradeability.get("tradeable")))
+            history = promotion.get("history") or {}
+            live_capable_now = bool(promotion.get("live_capable_now") and risk_ok)
+            distance = float(promotion.get("distance", 0.0) or 0.0)
+            gaps = list(promotion.get("blockers") or [])
+            if not risk_ok:
+                gaps.extend(f"risk:{name}" for name in risk_blockers)
+                distance += max(1.0, 0.5 * len(risk_blockers))
             if live_capable_now and not args.include_tradeable:
                 continue
             report_rows.append(
@@ -152,6 +166,8 @@ def main() -> int:
                     "tradeable_now": bool(tradeability.get("tradeable")),
                     "live_capable_now": live_capable_now,
                     "history": history,
+                    "risk_ok": risk_ok,
+                    "risk_blockers": risk_blockers,
                     "distance": round(distance, 3),
                     "gaps": gaps,
                     "tradeability": tradeability,
@@ -171,6 +187,7 @@ def main() -> int:
     print(f"Window: last {args.minutes}m")
     print(
         "Thresholds:"
+        f" edge>={settings.live_assist_min_edge_bps:.0f}bps"
         f" samples>={settings.live_assist_min_execution_samples}"
         f" exec_score>={settings.live_assist_min_execution_score:.2f}"
         f" family_score>={settings.live_assist_min_tradable_family_score:.2f}"
@@ -186,6 +203,7 @@ def main() -> int:
             f"edge={row['edge_bps']:+.0f}bps conf={row['confidence']:.2f} "
             f"xq={row['execution_quality_score']:.2f} "
             f"tradeable={'yes' if row['tradeable_now'] else 'no'} "
+            f"risk={'yes' if row['risk_ok'] else 'no'} "
             f"live_capable={'yes' if row['live_capable_now'] else 'no'} "
             f"distance={row['distance']:.2f}"
         )
@@ -197,6 +215,7 @@ def main() -> int:
             f"fills={int(history.get('fills', 0) or 0)} wins={int(history.get('wins', 0) or 0)} "
             f"losses={int(history.get('losses', 0) or 0)}"
         )
+        print(f"   risk_blockers={','.join(row['risk_blockers']) or 'none'}")
         print(
             f"   book entry={float(tradeability.get('entry_price', 0.0) or 0.0):.3f} "
             f"exit={float(tradeability.get('exit_price', 0.0) or 0.0):.3f} "

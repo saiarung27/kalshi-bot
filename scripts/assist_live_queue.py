@@ -9,6 +9,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from repo_bootstrap import bootstrap_repo_python
+
+bootstrap_repo_python(Path(__file__).resolve().parents[1])
+
 import httpx
 
 from kalshi_bot.clients.rest import KalshiRestClient
@@ -111,6 +116,32 @@ def run_live_order_readiness(ticker: str, *, side: str, price: int, max_cost: in
         return {"ready_for_live_small_order_preview": False, "parse_error": output}
 
 
+def risk_gate_status(risk_report: dict[str, Any]) -> dict[str, Any]:
+    checks = risk_report.get("checks") or {}
+    blockers: list[str] = []
+    for name in (
+        "kill_switch",
+        "min_balance",
+        "daily_loss_cap",
+        "total_exposure",
+        "ticker_exposure",
+        "open_positions",
+        "planned_order_notional",
+        "order_rate",
+        "open_orders",
+        "reconcile",
+    ):
+        if checks.get(name, {}).get("ok"):
+            continue
+        blockers.append(name)
+    return {
+        "eligible": bool(risk_report.get("ok")) and not blockers,
+        "blockers": blockers,
+        "reconcile_ok": bool(checks.get("reconcile", {}).get("ok")),
+        "reconcile_mismatch_count": int(checks.get("reconcile", {}).get("mismatch_count") or 0),
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Operator queue for assisted live candidate review")
     parser.add_argument("--top", type=int, default=5, help="Number of candidates to show")
@@ -142,6 +173,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Include candidates whose live orderbook still looks untradeable",
     )
+    parser.add_argument(
+        "--include-readiness-blocked",
+        action="store_true",
+        help="Include candidates blocked by account-level live readiness or reconcile/risk gates",
+    )
     return parser
 
 
@@ -153,6 +189,7 @@ def enrich_queue(
     preview_top: int,
     minutes: int,
     include_untradeable: bool,
+    include_readiness_blocked: bool,
 ) -> list[dict]:
     client = KalshiRestClient()
     risk = LiveRiskManager()
@@ -162,6 +199,14 @@ def enrich_queue(
         balance = client.get_balance() if client.is_authenticated() else {}
         positions = client.get_positions() if client.is_authenticated() else {}
         orders = client.get_orders(limit=100) if client.is_authenticated() else {}
+        global_risk_report = risk.assess(
+            planned_max_cost_cents=max_cost,
+            balance_payload=balance,
+            positions_payload=positions,
+            orders_payload=orders,
+            auto_halt_on_reconcile_mismatch=settings.live_auto_halt_on_reconcile_mismatch,
+        )
+        global_risk_gate = risk_gate_status(global_risk_report)
         for index, row in enumerate(rows, start=1):
             candidate = row["candidate"]
             ticker = row["ticker"]
@@ -190,7 +235,9 @@ def enrich_queue(
                 balance_payload=balance,
                 positions_payload=positions,
                 orders_payload=orders,
+                auto_halt_on_reconcile_mismatch=settings.live_auto_halt_on_reconcile_mismatch,
             )
+            risk_gate = risk_gate_status(risk_report)
             readiness = {}
             if preview_top > 0 and index <= preview_top:
                 readiness = run_live_order_readiness(ticker, side=trade_side, price=price, max_cost=max_cost)
@@ -233,12 +280,23 @@ def enrich_queue(
                 "execution_history": history_gate,
                 "promotion": promotion,
                 "risk": risk_report,
+                "risk_gate": risk_gate,
+                "global_risk": global_risk_report,
+                "global_risk_gate": global_risk_gate,
                 "fetch_error": fetch_error,
                 "readiness": readiness,
                 "preview_command": preview_command,
                 "submit_command": submit_command,
             }
-            enriched_row["live_capable_now"] = bool(promotion.get("live_capable_now"))
+            enriched_row["live_capable_now"] = bool(promotion.get("live_capable_now") and risk_gate.get("eligible"))
+            enriched_row["suppressed_by_live_readiness"] = bool(not global_risk_gate.get("eligible"))
+            enriched_row["live_gate_blockers"] = [
+                *list(promotion.get("blockers") or []),
+                *[f"global_risk:{name}" for name in global_risk_gate.get("blockers", [])],
+                *[f"risk:{name}" for name in risk_gate.get("blockers", [])],
+            ]
+            if enriched_row["suppressed_by_live_readiness"] and not include_readiness_blocked:
+                continue
             if settings.live_assist_only_tradeable and not include_untradeable and not enriched_row["tradeable_now"]:
                 continue
             enriched.append(enriched_row)
@@ -268,6 +326,13 @@ def enrich_queue(
                     "execution_history_samples": int(history_gate.get("sample_count", 0) or 0),
                     "promotion_distance": float(promotion.get("distance", 0.0) or 0.0),
                     "promotion_blockers": list(promotion.get("blockers") or []),
+                    "risk_gate_eligible": bool(risk_gate.get("eligible")),
+                    "risk_gate_blockers": list(risk_gate.get("blockers") or []),
+                    "global_risk_gate_eligible": bool(global_risk_gate.get("eligible")),
+                    "global_risk_gate_blockers": list(global_risk_gate.get("blockers") or []),
+                    "reconcile_ok": bool(risk_gate.get("reconcile_ok")),
+                    "reconcile_mismatch_count": int(risk_gate.get("reconcile_mismatch_count", 0) or 0),
+                    "suppressed_by_live_readiness": bool(enriched_row["suppressed_by_live_readiness"]),
                     "live_capable_now": bool(enriched_row["live_capable_now"]),
                 },
                 market_summary=market_summary,
@@ -289,6 +354,8 @@ def enrich_queue(
             key=lambda row: (
                 not row.get("live_capable_now"),
                 float((row.get("promotion") or {}).get("distance", 999.0) or 999.0),
+                bool(row.get("suppressed_by_live_readiness")),
+                not (row.get("risk_gate") or {}).get("eligible"),
                 not row.get("tradeable_now"),
                 -float(row.get("tradeable_score", 0.0) or 0.0),
                 -float(candidate_queue_score(row.get("candidate", {}), memory=memory) or 0.0),
@@ -303,6 +370,8 @@ def enrich_queue(
                 "minutes": minutes,
                 "requested_top": len(rows),
                 "include_untradeable": include_untradeable,
+                "include_readiness_blocked": include_readiness_blocked,
+                "global_risk_gate": global_risk_gate,
                 "queue": enriched,
             },
         )
@@ -321,16 +390,25 @@ def format_candidate_line(row: dict) -> str:
         f"xq={float(candidate.get('execution_quality_score', 0.0) or 0.0):.2f} "
         f"exec={'yes' if candidate.get('executable') else 'no'} "
         f"tradeable={'yes' if row.get('tradeable_now') else 'no'} "
+        f"ready={'yes' if not row.get('suppressed_by_live_readiness') else 'no'} "
         f"live_capable={'yes' if row.get('live_capable_now') else 'no'}"
     )
 
 
-def print_queue(rows: list[dict], *, max_cost: int, minutes: int, include_untradeable: bool) -> None:
+def print_queue(
+    rows: list[dict],
+    *,
+    max_cost: int,
+    minutes: int,
+    include_untradeable: bool,
+    include_readiness_blocked: bool,
+) -> None:
     print(f"Assisted live queue from last {minutes}m")
     print(f"Source: {settings.observe_delta_log_file}")
     print(f"Planned max cost: ${max_cost / 100.0:.2f}")
     effective_tradeable_only = settings.live_assist_only_tradeable and not include_untradeable
     print(f"Tradeable only: {effective_tradeable_only}")
+    print(f"Include readiness-blocked: {include_readiness_blocked}")
     print()
     if not rows:
         print("No recent tradeable candidates available for assisted live review.")
@@ -367,6 +445,19 @@ def print_queue(rows: list[dict], *, max_cost: int, minutes: int, include_untrad
         print(
             f"   promotion distance={float(promotion.get('distance', 0.0) or 0.0):.2f} "
             f"blockers={','.join(promotion.get('blockers', []) or [])}"
+        )
+        risk_gate = row.get("risk_gate") or {}
+        print(
+            f"   risk_gate eligible={risk_gate.get('eligible')} "
+            f"blockers={','.join(risk_gate.get('blockers', []) or []) or 'none'} "
+            f"reconcile_ok={risk_gate.get('reconcile_ok')} "
+            f"reconcile_mismatches={int(risk_gate.get('reconcile_mismatch_count', 0) or 0)}"
+        )
+        global_risk_gate = row.get("global_risk_gate") or {}
+        print(
+            f"   global_risk_gate eligible={global_risk_gate.get('eligible')} "
+            f"blockers={','.join(global_risk_gate.get('blockers', []) or []) or 'none'} "
+            f"suppressed_by_live_readiness={bool(row.get('suppressed_by_live_readiness'))}"
         )
         print(
             f"entry={float(candidate.get('entry_price', 0.0) or 0.0):.3f} "
@@ -436,6 +527,7 @@ def main() -> int:
         preview_top=max(0, args.preview_top),
         minutes=max(1, args.minutes),
         include_untradeable=bool(args.include_untradeable),
+        include_readiness_blocked=bool(args.include_readiness_blocked),
     )
     if args.json:
         print(json.dumps(enriched, indent=2))
@@ -445,6 +537,7 @@ def main() -> int:
             max_cost=args.max_cost,
             minutes=args.minutes,
             include_untradeable=bool(args.include_untradeable),
+            include_readiness_blocked=bool(args.include_readiness_blocked),
         )
     return 0
 

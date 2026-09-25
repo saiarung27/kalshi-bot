@@ -4,7 +4,15 @@ from __future__ import annotations
 import argparse
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
+
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from repo_bootstrap import bootstrap_repo_python
+
+bootstrap_repo_python(Path(__file__).resolve().parents[1])
 
 from operator_dashboard import gather_dashboard
 from kalshi_bot.config import settings
@@ -201,6 +209,14 @@ def build_attention_board(snapshot: dict[str, Any], events: list[dict[str, Any]]
     return ranked
 
 
+def latest_readiness_event(events: list[dict[str, Any]]) -> dict[str, Any] | None:
+    readiness_events = [event for event in events if str(event.get("section") or "") == "readiness"]
+    if not readiness_events:
+        return None
+    readiness_events.sort(key=lambda row: str(row.get("recorded_at") or ""))
+    return readiness_events[-1]
+
+
 def main() -> int:
     args = build_parser().parse_args()
     snapshot = gather_dashboard(top=max(1, args.top), minutes=max(1, args.minutes))
@@ -214,9 +230,51 @@ def main() -> int:
         ),
     )[: max(1, args.event_top)]
     action_board = build_attention_board(snapshot, events)
+    readiness_event = latest_readiness_event(events)
+    readiness = snapshot.get("readiness") or {}
+    live_trades = snapshot.get("live_trades") or {}
+    readiness_risk = (readiness.get("risk") or {}).get("summary") or {}
+    readiness_gate = readiness.get("risk_gate") or {}
 
     print("Operator pulse")
     print(f"Window: last {max(1, args.minutes)}m")
+    print()
+
+    print("Readiness pulse")
+    print(
+        f"  env={readiness.get('env', settings.kalshi_env)} "
+        f"ready={'yes' if readiness.get('ready') else 'no'} "
+        f"kill_switch={'yes' if readiness_gate.get('kill_switch_enabled') else 'no'} "
+        f"orders_last_hour={int(readiness_risk.get('orders_last_hour') or 0)} "
+        f"reconcile_mismatches={int(readiness_risk.get('reconcile_mismatch_count') or 0)} "
+        f"blockers={','.join(readiness_gate.get('blockers') or []) or 'none'}"
+    )
+    if readiness_event:
+        print(
+            f"  latest_event={readiness_event.get('recorded_at','')} "
+            f"type={readiness_event.get('change_type','')} "
+            f"risk_ok={readiness_event.get('risk_ok')} "
+            f"kill_switch={readiness_event.get('kill_switch_enabled')}"
+        )
+    print()
+
+    print("Live trade pulse")
+    print(
+        f"  active={int(live_trades.get('active_trades') or 0)} "
+        f"open={int(live_trades.get('open_trades') or 0)} "
+        f"pending_exit={int(live_trades.get('pending_exit_trades') or 0)} "
+        f"cooldowns={len(live_trades.get('cooldowns') or {})}"
+    )
+    for row in list(live_trades.get("rows") or [])[: max(1, args.top)]:
+        print(
+            f"  {row.get('ticker','')} status={row.get('status','')} "
+            f"entry={_safe_float(row.get('entry_price')):.3f} "
+            f"mark={_safe_float(row.get('last_mark_price')):.3f} "
+            f"pnl={_safe_float(row.get('unrealized_return_pct')):+.1f}% "
+            f"exit_reason={row.get('exit_reason') or 'none'}"
+        )
+    if not list(live_trades.get("rows") or []):
+        print("  none")
     print()
 
     print("Attention board")

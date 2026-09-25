@@ -18,8 +18,14 @@ class ResearchScreenStrategy:
     ) -> tuple[list[ResearchCandidate], list[dict]]:
         results: list[ResearchCandidate] = []
         diagnostics: list[dict] = []
+        blacklist_patterns = [p.strip() for p in settings.paper_market_blacklist.split(",") if p.strip()]
 
         for market in markets:
+            # Market blacklist filtering
+            if blacklist_patterns and any(pattern in market.market_ticker for pattern in blacklist_patterns):
+                diagnostics.append(self._diagnostic(market, market.last_price, accepted=False, reason="blacklisted"))
+                continue
+
             reference_price = market.last_price
             if reference_price <= 0 and market.yes_bid > 0 and market.yes_ask > 0:
                 reference_price = (market.yes_bid + market.yes_ask) / 2.0
@@ -61,6 +67,16 @@ class ResearchScreenStrategy:
                         inferred_yes_probability=inferred_yes_probability,
                         confidence=confidence * 0.6,
                     )
+                    if not self._allow_ask_only_candidate(candidate):
+                        diagnostics.append(
+                            self._diagnostic(
+                                market,
+                                reference_price,
+                                accepted=False,
+                                reason="ask_only_below_quality_bar",
+                            )
+                        )
+                        continue
                     results.append(candidate)
                     diagnostics.append(
                         self._diagnostic(
@@ -75,9 +91,67 @@ class ResearchScreenStrategy:
                 continue
 
             if market.yes_ask > settings.paper_max_entry_price:
+                if allow_ask_only:
+                    candidate = self._build_quoted_blocked_candidate(
+                        market=market,
+                        reference_price=reference_price,
+                        spread=spread,
+                        inferred_yes_probability=inferred_yes_probability,
+                        confidence=confidence * 0.9,
+                        blocked_reason="above_max_entry_price",
+                    )
+                    if not self._allow_quoted_blocked_candidate(candidate):
+                        diagnostics.append(
+                            self._diagnostic(
+                                market,
+                                reference_price,
+                                accepted=False,
+                                reason="quoted_blocked_below_quality_bar",
+                            )
+                        )
+                        continue
+                    results.append(candidate)
+                    diagnostics.append(
+                        self._diagnostic(
+                            market,
+                            reference_price,
+                            accepted=True,
+                            reason=f"accepted_{candidate.trade_side}_quoted_blocked",
+                        )
+                    )
+                    continue
                 diagnostics.append(self._diagnostic(market, reference_price, accepted=False, reason="above_max_entry_price"))
                 continue
             if spread > (settings.paper_max_spread + 1e-9):
+                if allow_ask_only:
+                    candidate = self._build_quoted_blocked_candidate(
+                        market=market,
+                        reference_price=reference_price,
+                        spread=spread,
+                        inferred_yes_probability=inferred_yes_probability,
+                        confidence=confidence * 0.85,
+                        blocked_reason="spread_too_wide",
+                    )
+                    if not self._allow_quoted_blocked_candidate(candidate):
+                        diagnostics.append(
+                            self._diagnostic(
+                                market,
+                                reference_price,
+                                accepted=False,
+                                reason="quoted_blocked_below_quality_bar",
+                            )
+                        )
+                        continue
+                    results.append(candidate)
+                    diagnostics.append(
+                        self._diagnostic(
+                            market,
+                            reference_price,
+                            accepted=True,
+                            reason=f"accepted_{candidate.trade_side}_quoted_blocked",
+                        )
+                    )
+                    continue
                 diagnostics.append(self._diagnostic(market, reference_price, accepted=False, reason="spread_too_wide"))
                 continue
 
@@ -88,6 +162,9 @@ class ResearchScreenStrategy:
                 inferred_yes_probability=inferred_yes_probability,
                 confidence=confidence,
             )
+            if candidate.edge_bps < settings.research_min_edge_bps:
+                diagnostics.append(self._diagnostic(market, reference_price, accepted=False, reason="below_min_edge"))
+                continue
             results.append(candidate)
             diagnostics.append(
                 self._diagnostic(
@@ -98,16 +175,7 @@ class ResearchScreenStrategy:
                 )
             )
 
-        results.sort(
-            key=lambda item: (
-                not item.executable,
-                -item.execution_quality_score,
-                -item.edge_bps,
-                -item.confidence,
-                item.spread,
-                -item.volume,
-            )
-        )
+        results.sort(key=self._candidate_rank, reverse=True)
         diagnostics.sort(key=lambda row: (not row["accepted"], row["reason"], row["ticker"]))
         return results, diagnostics
 
@@ -187,12 +255,86 @@ class ResearchScreenStrategy:
         )
         return max(
             (yes_candidate, no_candidate),
-            key=lambda item: (
-                item.executable,
-                item.execution_quality_score,
-                item.edge_bps,
-                item.confidence,
-            ),
+            key=self._candidate_side_rank,
+        )
+
+    def _build_quoted_blocked_candidate(
+        self,
+        *,
+        market: MarketSnapshot,
+        reference_price: float,
+        spread: float,
+        inferred_yes_probability: float,
+        confidence: float,
+        blocked_reason: str,
+    ) -> ResearchCandidate:
+        yes_candidate = self._build_blocked_side_candidate(
+            market=market,
+            side="yes",
+            reference_price=reference_price,
+            spread=spread,
+            inferred_yes_probability=inferred_yes_probability,
+            confidence=confidence,
+            blocked_reason=blocked_reason,
+        )
+        no_candidate = self._build_blocked_side_candidate(
+            market=market,
+            side="no",
+            reference_price=reference_price,
+            spread=spread,
+            inferred_yes_probability=inferred_yes_probability,
+            confidence=confidence,
+            blocked_reason=blocked_reason,
+        )
+        return max((yes_candidate, no_candidate), key=self._candidate_side_rank)
+
+    def _candidate_side_rank(self, item: ResearchCandidate) -> tuple[float, ...]:
+        return (
+            float(item.edge_bps >= settings.research_min_edge_bps),
+            item.edge_bps,
+            float(item.executable),
+            item.bid_support_ratio,
+            item.execution_quality_score,
+            item.confidence,
+            -item.spread,
+        )
+
+    def _candidate_rank(self, item: ResearchCandidate) -> tuple[float, ...]:
+        exit_size_score = min(1.0, item.exit_bid_size / max(settings.live_assist_min_top_book_contracts, 1.0))
+        exit_depth_score = min(1.0, item.exit_depth_contracts / max(settings.live_assist_min_depth_contracts, 1.0))
+        entry_size_score = min(1.0, item.entry_ask_size / max(settings.live_assist_min_top_book_contracts, 1.0))
+        entry_depth_score = min(1.0, item.entry_depth_contracts / max(settings.live_assist_min_depth_contracts, 1.0))
+        watchlist_penalty = 1.0 if item.market_regime == "ask_only_watchlist" else 0.0
+        positive_edge = max(0.0, item.edge_bps)
+        negative_edge_penalty = min(400.0, max(0.0, -item.edge_bps))
+        entry_price_band = max(0.01, settings.research_price_ceiling - settings.research_price_floor)
+        entry_affordability = 1.0 - min(
+            1.0,
+            max(0.0, item.entry_price - settings.research_price_floor) / entry_price_band,
+        )
+        watchlist_quality = 0.0
+        if item.market_regime == "ask_only_watchlist":
+            watchlist_quality = (
+                (0.45 * entry_affordability)
+                + (0.30 * min(1.0, positive_edge / 100.0))
+                + (0.15 * item.confidence)
+                + (0.10 * min(1.0, item.entry_ask_size / max(settings.live_assist_min_top_book_contracts, 1.0)))
+            )
+        return (
+            float(item.executable),
+            item.bid_support_ratio,
+            exit_size_score,
+            exit_depth_score,
+            item.execution_quality_score,
+            watchlist_quality,
+            positive_edge,
+            -negative_edge_penalty,
+            item.confidence,
+            -watchlist_penalty,
+            -item.spread,
+            entry_size_score,
+            entry_depth_score,
+            item.volume,
         )
 
     def _build_side_candidate(
@@ -231,6 +373,57 @@ class ResearchScreenStrategy:
             market=market,
             strategy="research_screen",
             market_regime=f"two_sided_{side}",
+            trade_side=side,
+            thesis=thesis,
+            spread=spread,
+            yes_probability=inferred_yes_probability,
+            side_probability=side_probability,
+            confidence=confidence,
+            edge_bps=edge_bps,
+            expected_value_per_contract=expected_value_per_contract,
+            entry_price=price_view["entry_price"],
+            exit_price=price_view["exit_price"],
+            target_exit_price=target_exit_price,
+            stop_loss_price=stop_loss_price,
+            execution_metrics=execution_metrics,
+            profit_taking_strategy=profit_taking_strategy,
+        )
+
+    def _build_blocked_side_candidate(
+        self,
+        *,
+        market: MarketSnapshot,
+        side: Literal["yes", "no"],
+        reference_price: float,
+        spread: float,
+        inferred_yes_probability: float,
+        confidence: float,
+        blocked_reason: str,
+    ) -> ResearchCandidate:
+        price_view = self._price_view(market, side=side)
+        side_probability = inferred_yes_probability if side == "yes" else (1.0 - inferred_yes_probability)
+        edge_bps = (side_probability - price_view["entry_price"]) * 10000.0
+        expected_value_per_contract = side_probability - price_view["entry_price"]
+        target_exit_price = min(0.99, max(price_view["entry_price"], side_probability + 0.01))
+        stop_loss_price = max(0.01, price_view["entry_price"] - max(0.03, spread))
+        execution_metrics = self._execution_metrics(
+            market=market,
+            side=side,
+            reference_price=reference_price,
+            spread=spread,
+            executable=False,
+        )
+        thesis = (
+            f"Observe-only quoted candidate on the {side.upper()} side: the market has a two-sided quote, "
+            f"but it is currently blocked for execution by {blocked_reason.replace('_', ' ')}."
+        )
+        profit_taking_strategy = (
+            f"observe only: wait for {side.upper()} entry quality and exit structure to improve before enabling any trade path"
+        )
+        return self._candidate(
+            market=market,
+            strategy="observe_quoted_blocked",
+            market_regime=f"quoted_blocked_{side}",
             trade_side=side,
             thesis=thesis,
             spread=spread,
@@ -348,6 +541,25 @@ class ResearchScreenStrategy:
         if market.yes_ask < settings.research_price_floor or market.yes_ask > settings.research_price_ceiling:
             return False
         return reference_price > 0 or market.volume > 0 or market.open_interest > 0
+
+    def _allow_ask_only_candidate(self, candidate: ResearchCandidate) -> bool:
+        return bool(
+            candidate.entry_price <= settings.observe_ask_only_max_entry_price
+            and candidate.edge_bps >= settings.observe_ask_only_min_edge_bps
+            and candidate.execution_quality_score >= settings.observe_ask_only_min_execution_quality
+            and candidate.entry_ask_size >= settings.observe_ask_only_min_entry_size
+        )
+
+    def _allow_quoted_blocked_candidate(self, candidate: ResearchCandidate) -> bool:
+        spread_shortfall = max(0.0, candidate.spread - settings.paper_max_spread)
+        return bool(
+            candidate.entry_price <= settings.observe_quoted_blocked_max_entry_price
+            and candidate.edge_bps >= settings.observe_quoted_blocked_min_edge_bps
+            and candidate.execution_quality_score >= settings.observe_quoted_blocked_min_execution_quality
+            and spread_shortfall <= settings.observe_quoted_blocked_max_spread_shortfall
+            and candidate.bid_support_ratio >= settings.observe_quoted_blocked_min_bid_support_ratio
+            and candidate.exit_bid_size >= settings.observe_quoted_blocked_min_exit_bid_size
+        )
 
     def _infer_ask_only_true_probability(
         self,

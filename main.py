@@ -1,13 +1,26 @@
+from pathlib import Path
 import sys
+
+from repo_bootstrap import bootstrap_repo_python
+
+bootstrap_repo_python(Path(__file__).resolve().parent)
 
 from kalshi_bot.engine import KalshiResearchEngine
 from kalshi_bot.config import settings
+from kalshi_bot.live_auto import run_live_loop
 
 
 def main() -> None:
+    cli_mode = sys.argv[1].strip().lower() if len(sys.argv) > 1 else settings.bot_mode
+    if cli_mode == "live":
+        run_live_loop(
+            max_cycles=settings.live_autonomous_max_cycles,
+            poll_seconds=settings.live_autonomous_poll_seconds,
+        )
+        return
+
     engine = KalshiResearchEngine()
     try:
-        cli_mode = sys.argv[1].strip().lower() if len(sys.argv) > 1 else settings.bot_mode
         if cli_mode == "observe":
             engine.observe()
             return
@@ -17,10 +30,6 @@ def main() -> None:
         if cli_mode == "paper":
             engine.paper_trade()
             return
-        if cli_mode == "live":
-            raise SystemExit(
-                "Autonomous live mode is not enabled. Use scripts/live_small_order.py for a hard-capped manual live test."
-            )
 
         snapshots = engine.scan()
         opportunities = engine.find_opportunities(snapshots)

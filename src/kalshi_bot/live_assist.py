@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+from math import ceil
 from pathlib import Path
 
 from kalshi_bot.config import settings
@@ -251,9 +252,15 @@ def promotion_status(
     history = execution_history_gate(candidate, memory=memory)
     blockers: list[str] = []
     distance = 0.0
+    edge_bps = float(candidate.get("edge_bps", 0.0) or 0.0)
     if not tradeable_now:
         blockers.append("not_tradeable_now")
         distance += 2.0
+
+    edge_gap = max(0.0, settings.live_assist_min_edge_bps - edge_bps)
+    if edge_gap > 0:
+        blockers.append(f"edge+{max(1, ceil(edge_gap))}bps")
+        distance += edge_gap / 25.0
 
     samples = int(history.get("sample_count", 0) or 0)
     sample_gap = max(0, settings.live_assist_min_execution_samples - samples)
@@ -276,7 +283,11 @@ def promotion_status(
         distance += 1.5
 
     blockers = list(dict.fromkeys(blockers))
-    live_capable_now = bool(tradeable_now and history.get("eligible"))
+    live_capable_now = bool(
+        tradeable_now
+        and history.get("eligible")
+        and edge_bps >= settings.live_assist_min_edge_bps
+    )
     if not blockers:
         blockers = ["live_capable_now"]
     return {
@@ -284,4 +295,6 @@ def promotion_status(
         "blockers": blockers,
         "distance": round(distance, 3),
         "history": history,
+        "edge_bps": round(edge_bps, 2),
+        "edge_threshold_bps": round(settings.live_assist_min_edge_bps, 2),
     }

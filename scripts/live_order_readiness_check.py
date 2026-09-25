@@ -3,7 +3,15 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 from typing import Any
+
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from repo_bootstrap import bootstrap_repo_python
+
+bootstrap_repo_python(Path(__file__).resolve().parents[1])
 
 import httpx
 
@@ -202,6 +210,7 @@ def main() -> int:
                 balance_payload=balance,
                 positions_payload=positions,
                 orders_payload=orders,
+                auto_halt_on_reconcile_mismatch=settings.live_auto_halt_on_reconcile_mismatch,
             )
             report["checks"]["risk"] = risk_report
         else:

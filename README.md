@@ -67,6 +67,13 @@ python scripts/stream_user_activity.py
 python scripts/paper_health_check.py
 python scripts/live_readiness_check.py
 python scripts/live_observe.py
+python scripts/observe_blocker_report.py --limit 500 --top 6 --windows 15,60,240
+python scripts/observe_near_miss_report.py --limit 500 --top 8 --minutes 240
+python scripts/observe_near_miss_graduations.py --limit 500 --top 8 --minutes 240
+python scripts/observe_near_miss_families.py --limit 500 --top 8 --minutes 240
+python scripts/observe_near_miss_family_memory.py --top 10
+python scripts/observe_near_miss_family_history.py --top 10
+python scripts/rebuild_observe_near_miss_family_memory.py --limit 1000
 python scripts/live_order_readiness_check.py --ticker YOUR-TICKER --yes-price 1
 python scripts/live_kill_switch.py --with-account
 python scripts/assist_live_queue.py --top 3 --preview-top 1
@@ -646,6 +653,12 @@ Review handoff pulse events:
 
 ```bash
 python scripts/operator_handoff_pulse_events.py --minutes 240 --top 20
+```
+
+Evaluate the full first-live-order checklist for one ticker:
+
+```bash
+python scripts/first_live_order_check.py --ticker YOUR-TICKER --side yes --price 20 --max-cost 1000
 ```
 
 Refreshing operator handoff:

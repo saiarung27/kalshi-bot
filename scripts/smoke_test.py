@@ -5,7 +5,7 @@ def main() -> None:
     client = KalshiRestClient()
 
     print("Checking market discovery...")
-    markets = client.get_markets(limit=5)
+    markets = client.get_markets_list(limit=5)
     print(f"Loaded {len(markets)} markets")
 
     if not markets:

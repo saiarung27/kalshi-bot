@@ -194,6 +194,35 @@ def persistent_names(rows: list[dict], limit: int) -> list[str]:
     return result
 
 
+def readiness_mix(rows: list[dict]) -> list[str]:
+    known = 0
+    suppressed = 0
+    reconcile_mismatch_total = 0
+    blocker_counts: Counter[str] = Counter()
+    for row in rows:
+        readiness = row.get("live_readiness") or {}
+        if not readiness:
+            continue
+        if bool(readiness.get("known")):
+            known += 1
+        if bool(readiness.get("queue_suppressed")):
+            suppressed += 1
+        reconcile_mismatch_total += int(readiness.get("reconcile_mismatch_count") or 0)
+        for blocker in readiness.get("blockers") or []:
+            blocker_counts[str(blocker)] += 1
+    if known <= 0:
+        return ["no readiness annotations in recent observe rows"]
+    lines = [
+        f"readiness_known_cycles={known}",
+        f"queue_suppressed_cycles={suppressed} ({(100.0 * suppressed / max(1, known)):.0f}%)",
+        f"avg_reconcile_mismatches_per_cycle={reconcile_mismatch_total / max(1, known):.2f}",
+    ]
+    if blocker_counts:
+        blocker, count = blocker_counts.most_common(1)[0]
+        lines.append(f"top_readiness_blocker={blocker} hits={count}")
+    return lines
+
+
 def strongest_current(rows: list[dict], field: str) -> dict | None:
     candidates = [row.get(field) for row in rows if row.get(field)]
     if not candidates:
@@ -416,6 +445,8 @@ def summarize_rows(rows: list[dict], *, top: int) -> None:
     print_section("Biggest deteriorators", deteriorators)
     print()
     print_section("Most persistent watchlist names", persistent)
+    print()
+    print_section("Readiness mix", readiness_mix(rows))
 
 
 def summarize_alert_rows(rows: list[dict], *, top: int) -> None:

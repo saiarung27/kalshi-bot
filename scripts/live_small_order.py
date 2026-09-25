@@ -7,7 +7,13 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from repo_bootstrap import bootstrap_repo_python
+
+bootstrap_repo_python(Path(__file__).resolve().parents[1])
+
 from kalshi_bot.config import settings
+from kalshi_bot.clients.rest import KalshiRestClient
 from kalshi_bot.demo_executor import DemoOrderExecutor
 from kalshi_bot.models import OrderPreviewRequest
 from kalshi_bot.observe_memory import ObserveLiquidityMemory
@@ -54,9 +60,39 @@ def run_order_readiness(ticker: str, *, side: str, price: int, max_cost: int) ->
         return {"ready_for_live_small_order": False, "parse_error": output}
 
 
+def _safe_float(value, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def run_sell_position_check(ticker: str, *, side: str, count: int) -> dict:
+    client = KalshiRestClient()
+    try:
+        positions = client.get_positions()
+    finally:
+        client.close()
+
+    market_positions = positions.get("market_positions") or []
+    matching = [row for row in market_positions if str(row.get("ticker") or "") == ticker]
+    signed_position = sum(_safe_float(row.get("position_fp") or row.get("position")) for row in matching)
+    available_contracts = signed_position if side == "yes" else abs(min(signed_position, 0.0))
+    return {
+        "ok": available_contracts >= count,
+        "ticker": ticker,
+        "side": side,
+        "count": count,
+        "signed_position_fp": signed_position,
+        "available_contracts": available_contracts,
+        "matching_ticker_positions": len(matching),
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Hard-capped manual live Kalshi order test")
     parser.add_argument("--ticker", required=True)
+    parser.add_argument("--action", choices=["buy", "sell"], default="buy")
     parser.add_argument("--side", choices=["yes", "no"], default="yes")
     parser.add_argument("--price", "--yes-price", dest="price", type=int, required=True)
     parser.add_argument("--max-cost", type=int, default=settings.live_order_max_cost_cents)
@@ -92,6 +128,8 @@ def ensure_live_guardrails(args) -> None:
         raise SystemExit(
             f"--ticker must match LIVE_ORDER_ALLOWLIST_TICKER ({allowlist})"
         )
+    if args.action == "sell" and args.time_in_force not in {"ioc", "immediate_or_cancel"}:
+        raise SystemExit("Manual live exits only support immediate_or_cancel")
 
 
 def main() -> int:
@@ -118,6 +156,7 @@ def main() -> int:
             readiness_summary={"preflight": preflight},
             order_request={
                 "ticker": args.ticker,
+                "action": args.action,
                 "side": args.side,
                 "price": args.price,
                 "max_cost": args.max_cost,
@@ -133,7 +172,39 @@ def main() -> int:
         )
         raise SystemExit("Preflight failed; refusing live order test")
 
-    readiness = run_order_readiness(args.ticker, side=args.side, price=args.price, max_cost=args.max_cost)
+    sell_position_check = {}
+    if args.action == "sell":
+        sell_position_check = run_sell_position_check(args.ticker, side=args.side, count=args.count)
+        print("\n[live-small-order] sell-position-check")
+        print(json.dumps(sell_position_check, indent=2))
+        if not sell_position_check.get("ok"):
+            record_signal_event(
+                stage="live_order_blocked_sell_position",
+                ticker=args.ticker,
+                signal_id=fallback_signal_id,
+                candidate=(recent_signal or {}).get("candidate") or {},
+                signal_context=(recent_signal or {}).get("signal_context") or {},
+                readiness_summary={"sell_position_check": sell_position_check},
+                order_request={
+                    "ticker": args.ticker,
+                    "action": args.action,
+                    "side": args.side,
+                    "price": args.price,
+                    "max_cost": args.max_cost,
+                    "submit": bool(args.submit),
+                },
+                notes="insufficient_position_to_sell",
+            )
+            observe_memory.record_outcome(
+                market_ticker=args.ticker,
+                event_key=event_key,
+                stage="live_order_blocked_sell_position",
+                side=args.side,
+            )
+            raise SystemExit("No sufficient matching live position to sell")
+
+    readiness_max_cost = 0 if args.action == "sell" else args.max_cost
+    readiness = run_order_readiness(args.ticker, side=args.side, price=args.price, max_cost=readiness_max_cost)
     print("\n[live-small-order] ticker-readiness")
     print(json.dumps(readiness, indent=2))
     if not readiness.get("ready_for_live_small_order_preview"):
@@ -147,6 +218,7 @@ def main() -> int:
             readiness_summary=readiness,
             order_request={
                 "ticker": args.ticker,
+                "action": args.action,
                 "side": args.side,
                 "price": args.price,
                 "max_cost": args.max_cost,
@@ -165,7 +237,7 @@ def main() -> int:
     request = OrderPreviewRequest(
         ticker=args.ticker,
         side=args.side,
-        action="buy",
+        action=args.action,
         count=args.count,
         yes_price=args.price,
         max_cost=args.max_cost,
@@ -194,7 +266,7 @@ def main() -> int:
             },
             orderbook_summary=preview["orderbook"],
             risk_summary=readiness.get("checks", {}).get("risk", {}),
-            readiness_summary=readiness,
+            readiness_summary={**readiness, "sell_position_check": sell_position_check},
             order_request=request.model_dump(),
             order_payload=preview["payload"],
             notes="live_preview_generated",
@@ -216,6 +288,7 @@ def main() -> int:
                     "yes_ask_dollars": preview["market"].get("yes_ask_dollars"),
                     "last_price_dollars": preview["market"].get("last_price_dollars"),
                     "requested_side": args.side,
+                    "requested_action": args.action,
                 },
                 indent=2,
             )
@@ -236,7 +309,7 @@ def main() -> int:
                 signal_id=signal_id,
                 candidate=(recent_signal or {}).get("candidate") or {},
                 signal_context=(recent_signal or {}).get("signal_context") or {},
-                readiness_summary=readiness,
+                readiness_summary={**readiness, "sell_position_check": sell_position_check},
                 order_request=request.model_dump(),
                 order_payload=preview["payload"],
                 notes="submit_readiness_failed",

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.local.kalshi-research-bot.paper-monitor</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/saiarungunuganti/CascadeProjects/kalshi-research-bot/.venv/bin/python</string>
+    <string>-u</string>
+    <string>/Users/saiarungunuganti/CascadeProjects/kalshi-research-bot/scripts/monitor_paper_24h.py</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/saiarungunuganti/CascadeProjects/kalshi-research-bot</string>
+  <key>StandardOutPath</key>
+  <string>/Users/saiarungunuganti/CascadeProjects/kalshi-research-bot/logs/paper_24h_monitor.out</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/saiarungunuganti/CascadeProjects/kalshi-research-bot/logs/paper_24h_monitor.err</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <false/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+  </dict>
+</dict>
+</plist>

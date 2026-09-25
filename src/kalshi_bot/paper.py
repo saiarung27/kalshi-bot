@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from kalshi_bot.config import settings
+from kalshi_bot.microstructure import assess_candidate_microstructure, kelly_sizing
 from kalshi_bot.models import MarketSnapshot, PaperPosition, PaperState, PaperTrade, ResearchCandidate
 from kalshi_bot.utils.persistence import append_jsonl, atomic_write_json, load_json_file
 
@@ -86,18 +87,71 @@ class PaperPortfolio:
             }
 
         price = _entry_price(market)
-        contracts = _contracts_for_cash(settings.paper_allocation_per_trade, price)
+        exit_price = _exit_price(market, fallback=price)
+        entry_size = _entry_size(candidate, market)
+        profitability = _profitability_check(candidate, entry_price=price, exit_price=exit_price)
+        microstructure = assess_candidate_microstructure(candidate, market, mode="paper")
+        kelly = kelly_sizing(
+            candidate,
+            entry_price=price,
+            bankroll=self.equity(),
+            max_cash=settings.paper_allocation_per_trade,
+        )
+        if settings.paper_realistic_execution:
+            if entry_size < settings.paper_min_top_book_contracts:
+                return {
+                    "allowed": False,
+                    "reason": "entry_size_too_small",
+                    "entry_size": round(entry_size, 2),
+                    "min_entry_size": settings.paper_min_top_book_contracts,
+                    "profitability": profitability,
+                    "microstructure": microstructure,
+                    "kelly": kelly,
+                }
+            if not profitability["ok"]:
+                return {
+                    "allowed": False,
+                    "reason": "profitability_gate",
+                    "profitability": profitability,
+                    "microstructure": microstructure,
+                    "kelly": kelly,
+                }
+            if not microstructure["ok"]:
+                return {
+                    "allowed": False,
+                    "reason": "microstructure_gate",
+                    "profitability": profitability,
+                    "microstructure": microstructure,
+                    "kelly": kelly,
+                }
+        allocation_cash = settings.paper_allocation_per_trade
+        if settings.paper_kelly_sizing_enabled:
+            if float(kelly.get("raw_fraction") or 0.0) <= 0:
+                return {
+                    "allowed": False,
+                    "reason": "kelly_size_zero",
+                    "price": price,
+                    "profitability": profitability,
+                    "microstructure": microstructure,
+                    "kelly": kelly,
+                }
+            allocation_cash = max(price, min(settings.paper_allocation_per_trade, float(kelly.get("cash") or 0.0)))
+        contracts = _contracts_for_cash(allocation_cash, price)
+        if settings.paper_realistic_execution:
+            contracts = min(contracts, int(entry_size))
         if contracts <= 0:
-            return {"allowed": False, "reason": "contracts_zero", "price": price}
+            return {"allowed": False, "reason": "contracts_zero", "price": price, "entry_size": round(entry_size, 2)}
 
         notional = round(contracts * price, 2)
-        fee = _fee(notional)
+        fee = _fee(notional, contracts=contracts)
         total_cost = round(notional + fee, 2)
         if total_cost > self.state.cash:
             all_in_per_contract = price * (1 + settings.paper_fee_bps / 10000.0)
             contracts = _contracts_for_cash(self.state.cash, all_in_per_contract)
+            if settings.paper_realistic_execution:
+                contracts = min(contracts, int(entry_size))
             notional = round(contracts * price, 2)
-            fee = _fee(notional)
+            fee = _fee(notional, contracts=contracts)
             total_cost = round(notional + fee, 2)
         if contracts <= 0 or notional <= 0 or total_cost > self.state.cash:
             return {
@@ -116,6 +170,11 @@ class PaperPortfolio:
             "notional": notional,
             "fee": fee,
             "total_cost": total_cost,
+            "entry_size": round(entry_size, 2),
+            "exit_price": round(exit_price, 4),
+            "profitability": profitability,
+            "microstructure": microstructure,
+            "kelly": kelly,
         }
 
     def inspect_exit_decisions(self, market_map: dict[str, MarketSnapshot], cycle: int) -> list[dict]:
@@ -247,7 +306,7 @@ class PaperPortfolio:
                 continue
 
             sale_value = round(position.contracts * exit_price, 2)
-            fee = _fee(sale_value)
+            fee = _fee(sale_value, contracts=position.contracts)
             net_proceeds = round(sale_value - fee, 2)
             realized_pnl = round(net_proceeds - position.entry_cost, 2)
             executed.append(
@@ -311,6 +370,8 @@ def _contracts_for_cash(cash: float, price: float) -> int:
 def _entry_price(market: MarketSnapshot) -> float:
     if market.yes_ask > 0:
         return round(min(1.0, market.yes_ask + settings.paper_entry_slippage), 3)
+    if market.implied_yes_ask > 0:
+        return round(min(1.0, market.implied_yes_ask + settings.paper_entry_slippage), 3)
     if market.last_price > 0:
         return round(min(1.0, market.last_price + settings.paper_entry_slippage), 3)
     return 0.0
@@ -325,6 +386,8 @@ def _exit_price(market: MarketSnapshot, fallback: float) -> float:
 
 
 def _mark_price(market: MarketSnapshot, fallback: float) -> float:
+    if settings.paper_realistic_execution and market.yes_bid > 0:
+        return round(max(0.0, market.yes_bid - settings.paper_exit_slippage), 3)
     if market.last_price > 0:
         return round(market.last_price, 3)
     if market.yes_bid > 0 and market.yes_ask > 0:
@@ -332,8 +395,66 @@ def _mark_price(market: MarketSnapshot, fallback: float) -> float:
     return round(fallback, 3)
 
 
-def _fee(notional: float) -> float:
-    return round(notional * (settings.paper_fee_bps / 10000.0), 2)
+def _fee(notional: float, *, contracts: int) -> float:
+    bps_fee = notional * (settings.paper_fee_bps / 10000.0)
+    per_contract_fee = max(0, contracts) * max(0.0, settings.paper_fee_per_contract_cents) / 100.0
+    return round(max(bps_fee, per_contract_fee), 2)
+
+
+def _entry_size(candidate: ResearchCandidate, market: MarketSnapshot) -> float:
+    values = [
+        candidate.entry_ask_size,
+        candidate.implied_yes_ask_size,
+        market.implied_yes_ask_size,
+    ]
+    for value in values:
+        if value > 0:
+            return float(value)
+    return 0.0
+
+
+def _profitability_check(candidate: ResearchCandidate, *, entry_price: float, exit_price: float) -> dict:
+    if not settings.paper_realistic_execution:
+        return {"ok": True, "disabled": True, "blockers": []}
+    if entry_price <= 0:
+        return {"ok": False, "blockers": ["paper:no_entry_price"]}
+
+    target_price = candidate.target_exit_price or round(entry_price * (1.0 + settings.paper_profit_take_pct), 4)
+    stop_price = candidate.stop_loss_price or round(max(0.01, entry_price * (1.0 - settings.paper_stop_loss_pct)), 4)
+    expected_value_cents = candidate.expected_value_per_contract * 100.0
+    if expected_value_cents <= 0:
+        expected_value_cents = candidate.edge_bps / 100.0
+    spread_cents = max(0.0, (entry_price - exit_price) * 100.0) if exit_price > 0 else 99.0
+    target_profit_cents = max(0.0, (target_price - entry_price) * 100.0)
+    stop_risk_cents = max(0.01, (entry_price - stop_price) * 100.0)
+    estimated_cost_cents = spread_cents + max(0.0, settings.paper_estimated_round_trip_fee_cents)
+    net_edge_cents = expected_value_cents - estimated_cost_cents
+    reward_risk = target_profit_cents / stop_risk_cents if stop_risk_cents > 0 else 0.0
+    cost_fraction_of_target = estimated_cost_cents / target_profit_cents if target_profit_cents > 0 else 999.0
+
+    blockers: list[str] = []
+    if spread_cents > settings.paper_max_spread * 100.0:
+        blockers.append("paper:spread")
+    if net_edge_cents < settings.paper_min_net_edge_cents:
+        blockers.append("paper:net_edge")
+    if reward_risk < settings.paper_min_reward_risk:
+        blockers.append("paper:reward_risk")
+    if cost_fraction_of_target > settings.paper_max_cost_fraction_of_target:
+        blockers.append("paper:cost_vs_target")
+    return {
+        "ok": not blockers,
+        "blockers": blockers,
+        "entry_price": round(entry_price, 4),
+        "exit_price": round(exit_price, 4),
+        "target_price": round(target_price, 4),
+        "stop_price": round(stop_price, 4),
+        "expected_value_cents": round(expected_value_cents, 3),
+        "spread_cents": round(spread_cents, 3),
+        "estimated_cost_cents": round(estimated_cost_cents, 3),
+        "net_edge_cents": round(net_edge_cents, 3),
+        "reward_risk": round(reward_risk, 3),
+        "cost_fraction_of_target": round(cost_fraction_of_target, 3),
+    }
 
 
 def _prune_cooldowns(cooldowns: dict[str, int], cycle: int) -> dict[str, int]:
