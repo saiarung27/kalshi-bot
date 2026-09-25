@@ -86,6 +86,43 @@ class DemoOrderExecutor:
         self._record("cancel_order", request={"order_id": order_id}, response=response)
         return response
 
+    def amend(
+        self,
+        order_id: str,
+        request: OrderPreviewRequest,
+        *,
+        price_cents: int | None = None,
+        count: int | None = None,
+    ) -> dict[str, Any]:
+        payload = request.to_amend_payload(price_cents=price_cents, count=count)
+        response = self.client.amend_order(order_id, payload)
+        self.ledger.update_from_response(response)
+        self._record(
+            "amend_order",
+            request={"order_id": order_id, **request.model_dump()},
+            payload=payload,
+            response=response,
+        )
+        return response
+
+    def decrease(
+        self, order_id: str, *, reduce_by=None, reduce_to=None
+    ) -> dict[str, Any]:
+        response = self.client.decrease_order(
+            order_id, reduce_by=reduce_by, reduce_to=reduce_to
+        )
+        self.ledger.update_from_response(response)
+        self._record(
+            "decrease_order",
+            request={
+                "order_id": order_id,
+                "reduce_by": reduce_by,
+                "reduce_to": reduce_to,
+            },
+            response=response,
+        )
+        return response
+
     def reconcile_orders(self) -> list[dict[str, Any]]:
         transitions: list[dict[str, Any]] = []
         for tracked in self.ledger.list_orders():

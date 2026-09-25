@@ -7,6 +7,7 @@ import httpx
 
 from kalshi_bot.auth import KalshiRequestSigner
 from kalshi_bot.config import settings
+from kalshi_bot.models import v2_count_str
 
 
 class KalshiRestClient:
@@ -139,11 +140,46 @@ class KalshiRestClient:
         return self._request("GET", f"/portfolio/orders/{order_id}")
 
     def create_order(self, payload: dict[str, Any]) -> dict:
+        """Submit a V2 order body (see OrderPreviewRequest.to_order_payload).
+
+        Writes go to POST /portfolio/events/orders. The legacy
+        POST /portfolio/orders returns HTTP 410 (deprecated_v1_order_endpoint)
+        since June 2026 and must not be used.
+        """
         if not self.is_authenticated():
             raise RuntimeError("Order creation requires Kalshi API credentials")
-        return self._request("POST", "/portfolio/orders", json_body=payload)
+        return self._request("POST", "/portfolio/events/orders", json_body=payload)
 
     def cancel_order(self, order_id: str) -> dict:
         if not self.is_authenticated():
             raise RuntimeError("Order cancel requires Kalshi API credentials")
-        return self._request("DELETE", f"/portfolio/orders/{order_id}")
+        return self._request("DELETE", f"/portfolio/events/orders/{order_id}")
+
+    def amend_order(self, order_id: str, payload: dict[str, Any]) -> dict:
+        """Amend a resting order (V2 body; see OrderPreviewRequest.to_amend_payload)."""
+        if not self.is_authenticated():
+            raise RuntimeError("Order amend requires Kalshi API credentials")
+        return self._request(
+            "POST", f"/portfolio/events/orders/{order_id}/amend", json_body=payload
+        )
+
+    def decrease_order(
+        self,
+        order_id: str,
+        *,
+        reduce_by: Any | None = None,
+        reduce_to: Any | None = None,
+    ) -> dict:
+        """Reduce a resting order's size. Exactly one of reduce_by / reduce_to."""
+        if not self.is_authenticated():
+            raise RuntimeError("Order decrease requires Kalshi API credentials")
+        if (reduce_by is None) == (reduce_to is None):
+            raise ValueError("exactly one of reduce_by / reduce_to is required")
+        body: dict[str, Any] = {}
+        if reduce_by is not None:
+            body["reduce_by"] = v2_count_str(reduce_by)
+        else:
+            body["reduce_to"] = v2_count_str(reduce_to)
+        return self._request(
+            "POST", f"/portfolio/events/orders/{order_id}/decrease", json_body=body
+        )

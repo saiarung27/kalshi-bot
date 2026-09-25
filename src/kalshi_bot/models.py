@@ -1,9 +1,64 @@
 from __future__ import annotations
 
 import hashlib
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Literal
 
 from pydantic import BaseModel, Field
+
+
+# ---------------------------------------------------------------------------
+# Kalshi V2 order translation (yes/no vocabulary -> V2 single YES book)
+#
+# Kalshi retired the legacy order endpoint: POST /portfolio/orders returns
+# HTTP 410 (deprecated_v1_order_endpoint) since June 2026. Order writes go
+# through the V2 event-market family (POST /portfolio/events/orders) which is
+# a single YES book: side is "bid" (buy YES) or "ask" (sell YES), price is a
+# fixed-point YES-dollar string, count is a fixed-point string, and
+# time_in_force + self_trade_prevention_type are required.
+#
+# The bot keeps its yes/no/buy/sell vocabulary at the call-site level;
+# translation happens here, inside the payload builders.
+# ---------------------------------------------------------------------------
+
+_V2_BOOK_SIDE: dict[tuple[str, str], str] = {
+    ("yes", "buy"): "bid",
+    ("yes", "sell"): "ask",
+    ("no", "buy"): "ask",  # buying NO == selling YES at the complement
+    ("no", "sell"): "bid",  # selling NO == buying YES at the complement
+}
+
+_V2_SELF_TRADE_PREVENTION = "taker_at_cross"
+
+
+def v2_book_side(side: str, action: str) -> str:
+    """Map (yes/no, buy/sell) onto the V2 single-book side (bid/ask)."""
+    try:
+        return _V2_BOOK_SIDE[(side.lower(), action.lower())]
+    except KeyError:
+        raise ValueError(f"invalid side/action: {side!r}/{action!r}") from None
+
+
+def v2_yes_price_dollars(side: str, action: str, price_cents: int) -> str:
+    """Price in cents on the traded side -> V2 fixed-point YES dollar string."""
+    if not 1 <= price_cents <= 99:
+        raise ValueError(f"price_cents must be 1..99, got {price_cents}")
+    key = (side.lower(), action.lower())
+    if key in (("yes", "buy"), ("yes", "sell")):
+        yes_cents = price_cents
+    elif key in (("no", "buy"), ("no", "sell")):
+        yes_cents = 100 - price_cents
+    else:
+        raise ValueError(f"invalid side/action: {side!r}/{action!r}")
+    return f"{(Decimal(yes_cents) / 100):.4f}"
+
+
+def v2_count_str(count) -> str:
+    """Count -> V2 fixed-point string (quantized to 0.01, must be positive)."""
+    d = Decimal(str(count)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if d <= 0:
+        raise ValueError(f"count must be positive, got {count}")
+    return format(d, "f")
 
 
 class MarketSnapshot(BaseModel):
@@ -118,21 +173,36 @@ class OrderPreviewRequest(BaseModel):
     signal_id: str = ""
 
     def to_order_payload(self) -> dict:
+        """Build the POST /portfolio/events/orders JSON body (V2).
+
+        `yes_price` is the limit price in cents on the traded side
+        (1..99); it is translated to the V2 YES-dollar fixed-point price,
+        and (side, action) to the V2 bid/ask side.
+        """
+        return {
+            "ticker": self.ticker,
+            "side": v2_book_side(self.side, self.action),
+            "count": v2_count_str(self.count),
+            "price": v2_yes_price_dollars(self.side, self.action, self.yes_price),
+            "time_in_force": self.normalized_time_in_force(),
+            "self_trade_prevention_type": _V2_SELF_TRADE_PREVENTION,
+            "client_order_id": self.client_order_id(),
+        }
+
+    def to_amend_payload(
+        self, *, price_cents: int | None = None, count: int | None = None
+    ) -> dict:
+        """Build the POST /portfolio/events/orders/{id}/amend JSON body (V2)."""
         payload = {
             "ticker": self.ticker,
-            "action": self.action,
-            "side": self.side,
-            "count": self.count,
-            "client_order_id": self.client_order_id(),
-            "type": "limit",
-            "time_in_force": self.normalized_time_in_force(),
+            "side": v2_book_side(self.side, self.action),
+            "price": v2_yes_price_dollars(
+                self.side, self.action,
+                self.yes_price if price_cents is None else price_cents,
+            ),
         }
-        price_key = "yes_price" if self.side == "yes" else "no_price"
-        if self.action == "buy":
-            payload["buy_max_cost"] = self.max_cost
-            payload[price_key] = self.yes_price
-        else:
-            payload[price_key] = self.yes_price
+        if count is not None:
+            payload["count"] = v2_count_str(count)
         return payload
 
     def normalized_time_in_force(self) -> str:
