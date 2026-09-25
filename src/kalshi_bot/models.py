@@ -70,7 +70,7 @@ class ResearchCandidate(BaseModel):
 class PaperPosition(BaseModel):
     market_ticker: str
     title: str
-    side: Literal["yes"] = "yes"
+    side: Literal["yes", "no"] = "yes"
     contracts: int
     entry_price: float
     entry_cost: float
@@ -95,7 +95,7 @@ class PaperState(BaseModel):
 class PaperTrade(BaseModel):
     recorded_at: str
     cycle: int
-    action: Literal["buy_yes", "sell_yes"]
+    action: Literal["buy_yes", "sell_yes", "buy_no", "sell_no"]
     market_ticker: str
     title: str
     contracts: int

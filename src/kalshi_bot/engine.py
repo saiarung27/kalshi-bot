@@ -519,7 +519,7 @@ class KalshiResearchEngine:
                     }
                 )
                 continue
-            trade = self.paper_portfolio.buy_yes(candidate, market, cycle)
+            trade = self.paper_portfolio.enter_position(candidate, market, cycle)
             if trade is not None:
                 opened_trades.append(trade)
                 entry_attempts.append(
@@ -535,7 +535,7 @@ class KalshiResearchEngine:
                     {
                         "ticker": candidate.market_ticker,
                         "action": "skip",
-                        "reason": "buy_yes_returned_none",
+                        "reason": "enter_position_returned_none",
                         "candidate": candidate.model_dump(),
                     }
                 )

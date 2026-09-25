@@ -36,7 +36,7 @@ class PaperPortfolio:
             if market is None:
                 updated_positions.append(position)
                 continue
-            mark = _mark_price(market, fallback=position.current_price or position.entry_price)
+            mark = _mark_price(market, position.side, fallback=position.current_price or position.entry_price)
             current_value = round(position.contracts * mark, 2)
             unrealized_pnl = round(current_value - position.entry_cost, 2)
             updated_positions.append(
@@ -86,9 +86,10 @@ class PaperPortfolio:
                 "open_positions": self.open_positions_count(),
             }
 
-        price = _entry_price(market)
-        exit_price = _exit_price(market, fallback=price)
-        entry_size = _entry_size(candidate, market)
+        side = candidate.trade_side or "yes"
+        price = _entry_price(market, side)
+        exit_price = _exit_price(market, side, fallback=price)
+        entry_size = _entry_size(candidate, market, side)
         profitability = _profitability_check(candidate, entry_price=price, exit_price=exit_price)
         microstructure = assess_candidate_microstructure(candidate, market, mode="paper")
         kelly = kelly_sizing(
@@ -146,7 +147,7 @@ class PaperPortfolio:
         fee = _fee(notional, contracts=contracts)
         total_cost = round(notional + fee, 2)
         if total_cost > self.state.cash:
-            all_in_per_contract = price * (1 + settings.paper_fee_bps / 10000.0)
+            all_in_per_contract = price + _fee_per_contract(price)
             contracts = _contracts_for_cash(self.state.cash, all_in_per_contract)
             if settings.paper_realistic_execution:
                 contracts = min(contracts, int(entry_size))
@@ -165,6 +166,7 @@ class PaperPortfolio:
         return {
             "allowed": True,
             "reason": "eligible",
+            "side": side,
             "price": price,
             "contracts": contracts,
             "notional": notional,
@@ -191,7 +193,7 @@ class PaperPortfolio:
                 )
                 continue
 
-            exit_price = _exit_price(market, fallback=position.current_price or position.entry_price)
+            exit_price = _exit_price(market, position.side, fallback=position.current_price or position.entry_price)
             gross_pnl_pct = (exit_price - position.entry_price) / max(position.entry_price, 0.01)
             hold_cycles = max(0, cycle - position.entry_cycle)
             action = "hold"
@@ -221,10 +223,11 @@ class PaperPortfolio:
             )
         return decisions
 
-    def buy_yes(self, candidate: ResearchCandidate, market: MarketSnapshot, cycle: int) -> PaperTrade | None:
+    def enter_position(self, candidate: ResearchCandidate, market: MarketSnapshot, cycle: int) -> PaperTrade | None:
         entry_decision = self.inspect_entry_decision(candidate, market, cycle)
         if not entry_decision.get("allowed"):
             return None
+        side = str(entry_decision.get("side") or candidate.trade_side or "yes")
         price = float(entry_decision["price"])
         contracts = int(entry_decision["contracts"])
         notional = float(entry_decision["notional"])
@@ -235,10 +238,11 @@ class PaperPortfolio:
         position = PaperPosition(
             market_ticker=candidate.market_ticker,
             title=candidate.title,
+            side=side,  # type: ignore[arg-type]
             contracts=contracts,
             entry_price=price,
             entry_cost=total_cost,
-            current_price=_mark_price(market, fallback=price),
+            current_price=_mark_price(market, side, fallback=price),
             current_value=notional,
             unrealized_pnl=round(notional - total_cost, 2),
             opened_at=now,
@@ -257,7 +261,7 @@ class PaperPortfolio:
         trade = PaperTrade(
             recorded_at=now,
             cycle=cycle,
-            action="buy_yes",
+            action="buy_no" if side == "no" else "buy_yes",
             market_ticker=candidate.market_ticker,
             title=candidate.title,
             contracts=contracts,
@@ -280,7 +284,7 @@ class PaperPortfolio:
                 remaining.append(position)
                 continue
 
-            exit_price = _exit_price(market, fallback=position.current_price or position.entry_price)
+            exit_price = _exit_price(market, position.side, fallback=position.current_price or position.entry_price)
             gross_pnl_pct = (exit_price - position.entry_price) / max(position.entry_price, 0.01)
             hold_cycles = max(0, cycle - position.entry_cycle)
 
@@ -313,7 +317,7 @@ class PaperPortfolio:
                 PaperTrade(
                     recorded_at=utc_now_iso(),
                     cycle=cycle,
-                    action="sell_yes",
+                    action="sell_no" if position.side == "no" else "sell_yes",
                     market_ticker=position.market_ticker,
                     title=position.title,
                     contracts=position.contracts,
@@ -364,28 +368,65 @@ class PaperPortfolio:
 def _contracts_for_cash(cash: float, price: float) -> int:
     if price <= 0:
         return 0
-    return int(cash // price)
+    # epsilon absorbs float floor artifacts (e.g. 100 / 0.4 == 249.999...).
+    return int(cash / price + 1e-9)
 
 
-def _entry_price(market: MarketSnapshot) -> float:
-    if market.yes_ask > 0:
-        return round(min(1.0, market.yes_ask + settings.paper_entry_slippage), 3)
-    if market.implied_yes_ask > 0:
-        return round(min(1.0, market.implied_yes_ask + settings.paper_entry_slippage), 3)
-    if market.last_price > 0:
-        return round(min(1.0, market.last_price + settings.paper_entry_slippage), 3)
+def _no_ask(market: MarketSnapshot) -> float:
+    """Best ask price in NO-dollar terms, mirroring the strategy's price view."""
+    if market.implied_no_ask > 0:
+        return market.implied_no_ask
+    if market.yes_bid > 0:
+        return 1.0 - market.yes_bid
     return 0.0
 
 
-def _exit_price(market: MarketSnapshot, fallback: float) -> float:
-    if market.yes_bid > 0:
-        return round(max(0.0, market.yes_bid - settings.paper_exit_slippage), 3)
-    if market.last_price > 0:
+def _no_bid(market: MarketSnapshot) -> float:
+    """Best bid price in NO-dollar terms, mirroring the strategy's price view."""
+    if market.best_no_bid > 0:
+        return market.best_no_bid
+    if market.yes_ask > 0:
+        return 1.0 - market.yes_ask
+    return 0.0
+
+
+def _entry_price(market: MarketSnapshot, side: str) -> float:
+    if side == "no":
+        ask = _no_ask(market)
+    elif market.yes_ask > 0:
+        ask = market.yes_ask
+    elif market.implied_yes_ask > 0:
+        ask = market.implied_yes_ask
+    elif market.last_price > 0:
+        ask = market.last_price
+    else:
+        ask = 0.0
+    if ask <= 0:
+        return 0.0
+    return round(min(1.0, ask + settings.paper_entry_slippage), 3)
+
+
+def _exit_price(market: MarketSnapshot, side: str, fallback: float) -> float:
+    bid = _no_bid(market) if side == "no" else market.yes_bid
+    if bid > 0:
+        return round(max(0.0, bid - settings.paper_exit_slippage), 3)
+    if side == "yes" and market.last_price > 0:
         return round(max(0.0, market.last_price - settings.paper_exit_slippage), 3)
     return round(fallback, 3)
 
 
-def _mark_price(market: MarketSnapshot, fallback: float) -> float:
+def _mark_price(market: MarketSnapshot, side: str, fallback: float) -> float:
+    if side == "no":
+        if settings.paper_realistic_execution:
+            bid = _no_bid(market)
+            if bid > 0:
+                return round(max(0.0, bid - settings.paper_exit_slippage), 3)
+        ask, bid = _no_ask(market), _no_bid(market)
+        if ask > 0 and bid > 0:
+            return round((bid + ask) / 2.0, 3)
+        if bid > 0:
+            return round(bid, 3)
+        return round(fallback, 3)
     if settings.paper_realistic_execution and market.yes_bid > 0:
         return round(max(0.0, market.yes_bid - settings.paper_exit_slippage), 3)
     if market.last_price > 0:
@@ -395,18 +436,40 @@ def _mark_price(market: MarketSnapshot, fallback: float) -> float:
     return round(fallback, 3)
 
 
+def _fee_per_contract(price: float) -> float:
+    """Modeled venue fee for one contract at the given per-contract price.
+
+    Single source of truth for fee math: max(bps on price, per-contract floor).
+    """
+    bps_fee = max(0.0, price) * (settings.paper_fee_bps / 10000.0)
+    floor = max(0.0, settings.paper_fee_per_contract_cents) / 100.0
+    return max(bps_fee, floor)
+
+
+def _modeled_round_trip_fee_cents(entry_price: float, exit_price: float) -> float:
+    """Modeled round-trip fee in cents for one contract: entry leg + exit leg."""
+    return (_fee_per_contract(entry_price) + _fee_per_contract(exit_price)) * 100.0
+
+
 def _fee(notional: float, *, contracts: int) -> float:
-    bps_fee = notional * (settings.paper_fee_bps / 10000.0)
-    per_contract_fee = max(0, contracts) * max(0.0, settings.paper_fee_per_contract_cents) / 100.0
-    return round(max(bps_fee, per_contract_fee), 2)
+    contracts = max(0, contracts)
+    if contracts <= 0:
+        return 0.0
+    price = notional / contracts
+    return round(contracts * _fee_per_contract(price), 2)
 
 
-def _entry_size(candidate: ResearchCandidate, market: MarketSnapshot) -> float:
-    values = [
-        candidate.entry_ask_size,
-        candidate.implied_yes_ask_size,
-        market.implied_yes_ask_size,
-    ]
+def _entry_size(candidate: ResearchCandidate, market: MarketSnapshot, side: str) -> float:
+    if side == "no":
+        # candidate.entry_ask_size is already side-correct from the strategy;
+        # the NO ask is backed by the YES bid size in the book.
+        values = [candidate.entry_ask_size, market.best_yes_bid_size]
+    else:
+        values = [
+            candidate.entry_ask_size,
+            candidate.implied_yes_ask_size,
+            market.implied_yes_ask_size,
+        ]
     for value in values:
         if value > 0:
             return float(value)
@@ -427,7 +490,8 @@ def _profitability_check(candidate: ResearchCandidate, *, entry_price: float, ex
     spread_cents = max(0.0, (entry_price - exit_price) * 100.0) if exit_price > 0 else 99.0
     target_profit_cents = max(0.0, (target_price - entry_price) * 100.0)
     stop_risk_cents = max(0.01, (entry_price - stop_price) * 100.0)
-    estimated_cost_cents = spread_cents + max(0.0, settings.paper_estimated_round_trip_fee_cents)
+    round_trip_fee_cents = _modeled_round_trip_fee_cents(entry_price, target_price)
+    estimated_cost_cents = spread_cents + round_trip_fee_cents
     net_edge_cents = expected_value_cents - estimated_cost_cents
     reward_risk = target_profit_cents / stop_risk_cents if stop_risk_cents > 0 else 0.0
     cost_fraction_of_target = estimated_cost_cents / target_profit_cents if target_profit_cents > 0 else 999.0
@@ -450,6 +514,7 @@ def _profitability_check(candidate: ResearchCandidate, *, entry_price: float, ex
         "stop_price": round(stop_price, 4),
         "expected_value_cents": round(expected_value_cents, 3),
         "spread_cents": round(spread_cents, 3),
+        "round_trip_fee_cents": round(round_trip_fee_cents, 3),
         "estimated_cost_cents": round(estimated_cost_cents, 3),
         "net_edge_cents": round(net_edge_cents, 3),
         "reward_risk": round(reward_risk, 3),

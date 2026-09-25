@@ -244,7 +244,6 @@ class Settings(BaseSettings):
     paper_realistic_execution: bool = Field(default=True, alias="PAPER_REALISTIC_EXECUTION")
     paper_fee_per_contract_cents: float = Field(default=2.0, alias="PAPER_FEE_PER_CONTRACT_CENTS")
     paper_min_net_edge_cents: float = Field(default=3.0, alias="PAPER_MIN_NET_EDGE_CENTS")
-    paper_estimated_round_trip_fee_cents: float = Field(default=4.0, alias="PAPER_ESTIMATED_ROUND_TRIP_FEE_CENTS")
     paper_min_reward_risk: float = Field(default=1.5, alias="PAPER_MIN_REWARD_RISK")
     paper_max_cost_fraction_of_target: float = Field(default=0.40, alias="PAPER_MAX_COST_FRACTION_OF_TARGET")
     paper_min_top_book_contracts: float = Field(default=1.0, alias="PAPER_MIN_TOP_BOOK_CONTRACTS")
