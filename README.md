@@ -1,5 +1,7 @@
 # Kalshi Research Bot
 
+> **Status: personal research scaffold — not a product, and not financial advice.** This is one person's experimental Kalshi integration code. It contains live-order paths: if you configure real credentials and run live commands, real orders and real losses are possible. Use demo/paper mode first, read the live-readiness docs below, and do not rely on this code to trade. No license is granted for this repository; all rights are reserved unless a license file is added later.
+
 Python scaffold for building a Kalshi-native research and trading bot using the same high-level architecture as this Polymarket project: config -> auth -> market data clients -> strategy engine -> execution layer.
 
 This repo is designed for research-first integration work:
